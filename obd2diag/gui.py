@@ -5,6 +5,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from . import theme
 from .adapters.base import AdapterError
 from .adapters.elm327 import ELM327, list_ports, open_serial
 from .pids import PIDS
@@ -12,6 +13,7 @@ from .scanner import PENDING, PERMANENT, STORED, Scanner
 from .simulator import SimulatedELM327
 
 SIMULATOR = "Simulator (no hardware)"
+TILE_COLUMNS = 3
 
 
 class App:
@@ -20,6 +22,8 @@ class App:
         self.scanner = None
         self.live = False
         self.supported = []
+        self.tiles = {}
+        self.fonts = theme.apply(root)
         # All adapter traffic runs on one worker thread so commands never overlap.
         self.jobs = queue.Queue()
         self.results = queue.Queue()
@@ -32,67 +36,196 @@ class App:
 
     def _build(self):
         self.root.title("OBD2 Diagnostic")
-        self.root.geometry("760x520")
+        scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
+        width = min(int(860 * scale), self.root.winfo_screenwidth())
+        height = min(int(600 * scale), self.root.winfo_screenheight())
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(int(720 * scale), width), min(int(460 * scale), height))
 
-        top = ttk.Frame(self.root, padding=8)
-        top.pack(fill="x")
-        ttk.Label(top, text="Port").pack(side="left")
-        self.port = ttk.Combobox(top, width=44, state="readonly")
-        self.port.pack(side="left", padx=6)
-        ttk.Button(top, text="Refresh", command=self.refresh_ports).pack(side="left")
-        self.connect_button = ttk.Button(top, text="Connect", command=self.toggle_connection)
-        self.connect_button.pack(side="left", padx=6)
-
-        self.status = tk.StringVar(value="Not connected")
-        ttk.Label(self.root, textvariable=self.status, padding=(8, 2)).pack(
-            side="bottom", fill="x"
+        header = ttk.Frame(self.root, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
+        ttk.Label(
+            header, text="OBD2 Diagnostic", style="Header.TLabel", font=self.fonts["title"]
+        ).pack(side="left")
+        self.state_label = ttk.Label(header, style="Header.TLabel")
+        self.state_label.pack(side="right")
+        self.state_dot = tk.Canvas(
+            header, width=12, height=12, background=theme.HEADER, highlightthickness=0
         )
+        self.state_dot.pack(side="right", padx=6)
+        self.dot = self.state_dot.create_oval(1, 1, 11, 11, outline="")
+        self._set_state("Disconnected", theme.MUTED)
+
+        top = ttk.Frame(self.root, padding=(12, 10))
+        top.pack(fill="x")
+        ttk.Label(top, text="Port", style="Muted.TLabel").pack(side="left")
+        self.port = ttk.Combobox(top, width=40, state="readonly")
+        self.port.pack(side="left", padx=8, fill="x", expand=True)
+        ttk.Button(top, text="Refresh", command=self.refresh_ports).pack(side="left")
+        self.connect_button = ttk.Button(
+            top, text="Connect", style="Accent.TButton", command=self.toggle_connection
+        )
+        self.connect_button.pack(side="left", padx=(8, 0))
+
+        self.status = tk.StringVar(value="Choose a port and press Connect")
+        ttk.Label(
+            self.root, textvariable=self.status, style="Muted.TLabel", padding=(12, 6)
+        ).pack(side="bottom", fill="x")
 
         tabs = ttk.Notebook(self.root)
-        tabs.pack(fill="both", expand=True, padx=8)
+        tabs.pack(fill="both", expand=True, padx=12)
+        self.tabs = tabs
         self.buttons = []
 
-        codes = ttk.Frame(tabs, padding=8)
-        tabs.add(codes, text="Fault codes")
-        bar = ttk.Frame(codes)
+        codes = self._page("Fault codes")
+        bar = self._bar(codes)
+        self._button(bar, "Read codes", self.read_codes, "Accent.TButton")
+        self._button(bar, "Clear codes…", self.clear_codes, "Danger.TButton")
+        self.codes = self._table(codes, ("Type", "ECU", "Code", "Description"), (100, 80, 80, 500))
+        self.codes.tag_configure("Stored", foreground=theme.DANGER)
+        self.codes.tag_configure("Pending", foreground="#b45309")
+        self.codes.tag_configure("Permanent", foreground="#7c3aed")
+        self.codes_hint = self._hint(self.codes, "Connect, then press Read codes")
+
+        live = self._page("Live data")
+        bar = self._bar(live)
+        self.live_button = self._button(bar, "Start", self.toggle_live, "Accent.TButton")
+        self.tile_area = self._scrollable(live)
+        self.live_hint = self._hint(live, "Connect to see the values your car supports")
+
+        vehicle = self._page("Vehicle")
+        bar = self._bar(vehicle)
+        self._button(bar, "Read vehicle info", self.read_info, "Accent.TButton")
+        self.info = self._table(vehicle, ("Item", "Value"), (260, 460))
+        self.info.tag_configure("bad", foreground=theme.DANGER)
+        self.info_hint = self._hint(self.info, "Connect, then press Read vehicle info")
+
+        log = self._page("Log")
+        bar = self._bar(log)
+        ttk.Button(bar, text="Copy", command=self.copy_log).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Clear log", command=self.clear_log).pack(side="left")
+        self.log_text = tk.Text(
+            log, state="disabled", font=self.fonts["mono"], background=theme.HEADER,
+            foreground="#d7deea", relief="flat", padx=10, pady=8, highlightthickness=0,
+        )
+        self.log_text.tag_configure("sent", foreground="#7dd3fc")
+        self.log_text.pack(fill="both", expand=True, pady=(10, 0))
+
+    def _page(self, title):
+        page = ttk.Frame(self.tabs, style="Card.TFrame", padding=12)
+        self.tabs.add(page, text=title)
+        return page
+
+    def _bar(self, page):
+        bar = ttk.Frame(page, style="Card.TFrame")
         bar.pack(fill="x")
-        self._button(bar, "Read codes", self.read_codes)
-        self._button(bar, "Clear codes…", self.clear_codes)
-        self.codes = self._table(codes, ("Type", "ECU", "Code", "Description"), (90, 70, 70, 460))
+        return bar
 
-        live = ttk.Frame(tabs, padding=8)
-        tabs.add(live, text="Live data")
-        bar = ttk.Frame(live)
-        bar.pack(fill="x")
-        self.live_button = self._button(bar, "Start", self.toggle_live)
-        self.values = self._table(live, ("Parameter", "Value", "Unit"), (380, 160, 100))
-
-        vehicle = ttk.Frame(tabs, padding=8)
-        tabs.add(vehicle, text="Vehicle")
-        bar = ttk.Frame(vehicle)
-        bar.pack(fill="x")
-        self._button(bar, "Read vehicle info", self.read_info)
-        self.info = self._table(vehicle, ("Item", "Value"), (260, 420))
-
-        log = ttk.Frame(tabs, padding=8)
-        tabs.add(log, text="Log")
-        self.log_text = tk.Text(log, state="disabled", font=("Courier", 10))
-        self.log_text.pack(fill="both", expand=True)
-        self.tabs = tabs
-
-    def _button(self, parent, text, command):
-        button = ttk.Button(parent, text=text, command=command, state="disabled")
+    def _button(self, parent, text, command, style="TButton"):
+        button = ttk.Button(parent, text=text, command=command, style=style, state="disabled")
         button.pack(side="left", padx=(0, 6))
         self.buttons.append(button)
         return button
 
     def _table(self, parent, columns, widths):
-        table = ttk.Treeview(parent, columns=columns, show="headings")
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        frame.pack(fill="both", expand=True, pady=(10, 0))
+        table = ttk.Treeview(frame, columns=columns, show="headings", height=5)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
         for column, width in zip(columns, widths):
             table.heading(column, text=column, anchor="w")
-            table.column(column, width=width, anchor="w")
-        table.pack(fill="both", expand=True, pady=(8, 0))
+            table.column(column, width=width, anchor="w", stretch=column == columns[-1])
+        table.tag_configure("stripe", background=theme.STRIPE)
+        scroll.pack(side="right", fill="y")
+        table.pack(side="left", fill="both", expand=True)
         return table
+
+    def _fill(self, table, rows, tag=lambda row: ""):
+        table.delete(*table.get_children())
+        for index, row in enumerate(rows):
+            tags = [tag(row), "stripe" if index % 2 else ""]
+            table.insert("", "end", values=row, tags=[t for t in tags if t])
+
+    def _hint(self, parent, text):
+        """A message shown over an empty area."""
+        hint = ttk.Label(parent, text=text, style="Muted.TLabel", background=theme.CARD)
+        hint.place(relx=0.5, rely=0.5, anchor="center")
+        return hint
+
+    def _show_hint(self, hint, text):
+        hint["text"] = text
+        hint.place(relx=0.5, rely=0.5, anchor="center")
+        hint.lift()
+
+    def _scrollable(self, parent):
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        frame.pack(fill="both", expand=True, pady=(10, 0))
+        canvas = tk.Canvas(frame, background=theme.CARD, highlightthickness=0, height=100)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas, style="Card.TFrame")
+        window = canvas.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=(0, 0, e.width, e.height)))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        for column in range(TILE_COLUMNS):
+            inner.columnconfigure(column, weight=1, uniform="tile")
+
+        def wheel(event):
+            over = str(self.root.winfo_containing(event.x_root, event.y_root))
+            if over.startswith(str(canvas)) and inner.winfo_height() > canvas.winfo_height():
+                up = event.num == 4 or event.delta > 0
+                canvas.yview_scroll(-1 if up else 1, "units")
+
+        for name in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(name, wheel, add="+")
+        return inner
+
+    def _make_tiles(self, codes):
+        self._clear_tiles()
+        for index, code in enumerate(codes):
+            pid = PIDS[code]
+            tile = tk.Frame(
+                self.tile_area, background=theme.STRIPE, padx=12, pady=8,
+                highlightthickness=1, highlightbackground=theme.BORDER,
+            )
+            tile.grid(row=index // TILE_COLUMNS, column=index % TILE_COLUMNS,
+                      sticky="nsew", padx=4, pady=4)
+            tk.Label(tile, text=pid.name, background=theme.STRIPE, foreground=theme.MUTED).pack(
+                anchor="w"
+            )
+            row = tk.Frame(tile, background=theme.STRIPE)
+            row.pack(anchor="w")
+            value = tk.StringVar(value="–")
+            tk.Label(
+                row, textvariable=value, font=self.fonts["value"],
+                background=theme.STRIPE, foreground=theme.TEXT,
+            ).pack(side="left")
+            tk.Label(row, text=pid.unit, background=theme.STRIPE, foreground=theme.MUTED).pack(
+                side="left", anchor="s", padx=4, pady=(0, 5)
+            )
+            self.tiles[code] = value
+
+    def _clear_tiles(self):
+        self.tiles = {}
+        for child in self.tile_area.winfo_children():
+            child.destroy()
+
+    def _set_state(self, text, colour):
+        self.state_label["text"] = text
+        self.state_dot.itemconfigure(self.dot, fill=colour)
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_text.get("1.0", "end-1c"))
+        self.status.set("Log copied (it can contain your VIN)")
+
+    def clear_log(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
 
     # -- worker plumbing ---------------------------------------------------
 
@@ -118,7 +251,7 @@ class App:
 
     def _append_log(self, line):
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", line)
+        self.log_text.insert("end", line, "sent" if line.startswith(">") else "")
         lines = int(self.log_text.index("end-1c").split(".")[0])
         if lines > 2000:
             self.log_text.delete("1.0", f"{lines - 2000}.0")
@@ -145,6 +278,7 @@ class App:
         choice = self.port.get()
         self.connect_button["state"] = "disabled"
         self.status.set("Connecting…")
+        self._set_state("Connecting…", theme.WARN)
 
         def job():
             transport = (
@@ -162,6 +296,7 @@ class App:
 
         def failed(exc):
             self.connect_button["state"] = "normal"
+            self._set_state("Disconnected", theme.MUTED)
             self.show_error(exc)
 
         self.run(job, self._connected, failed)
@@ -171,9 +306,14 @@ class App:
         self.connect_button.configure(text="Disconnect", state="normal")
         for button in self.buttons:
             button["state"] = "normal"
-        self.values.delete(*self.values.get_children())
-        for code in self.supported:
-            self.values.insert("", "end", iid=str(code), values=(PIDS[code].name, "", PIDS[code].unit))
+        self._make_tiles(self.supported)
+        if self.supported:
+            self.live_hint.place_forget()
+        else:
+            self._show_hint(self.live_hint, "The car reports no supported values")
+        self.codes_hint["text"] = "Press Read codes"
+        self.info_hint["text"] = "Press Read vehicle info"
+        self._set_state("Connected", theme.GOOD)
         self.status.set(f"Connected: {self.scanner.adapter.protocol_name}")
 
     def disconnect(self):
@@ -184,8 +324,13 @@ class App:
         self.connect_button["text"] = "Connect"
         for button in self.buttons:
             button["state"] = "disabled"
-        for table in (self.codes, self.values, self.info):
+        for table in (self.codes, self.info):
             table.delete(*table.get_children())
+        self._clear_tiles()
+        self._show_hint(self.codes_hint, "Connect, then press Read codes")
+        self._show_hint(self.info_hint, "Connect, then press Read vehicle info")
+        self._show_hint(self.live_hint, "Connect to see the values your car supports")
+        self._set_state("Disconnected", theme.MUTED)
         self.status.set("Not connected")
 
     def read_codes(self):
@@ -201,9 +346,11 @@ class App:
         def done(rows):
             if scanner is not self.scanner:
                 return
-            self.codes.delete(*self.codes.get_children())
-            for row in rows:
-                self.codes.insert("", "end", values=row)
+            self._fill(self.codes, rows, tag=lambda row: row[0])
+            if rows:
+                self.codes_hint.place_forget()
+            else:
+                self._show_hint(self.codes_hint, "No fault codes found")
             self.status.set(f"{len(rows)} code(s) found")
 
         self.run(job, done)
@@ -240,8 +387,13 @@ class App:
         def done(value):
             if scanner is not self.scanner:
                 return
-            text = "-" if value is None else f"{value:.1f}".removesuffix(".0")
-            self.values.set(str(code), "Value", text)
+            if value is None:
+                text = "–"
+            elif PIDS[code].unit == "rpm":
+                text = f"{value:.0f}"
+            else:
+                text = f"{value:.1f}".removesuffix(".0")
+            self.tiles[code].set(text)
             self.root.after(20, self._live_step, index + 1, scanner)
 
         def failed(exc):
@@ -269,14 +421,17 @@ class App:
         def done(rows):
             if scanner is not self.scanner:
                 return
-            self.info.delete(*self.info.get_children())
-            for row in rows:
-                self.info.insert("", "end", values=row)
+            def tag(row):
+                return "bad" if row[1] in ("ON", "NOT ready") else ""
+
+            self._fill(self.info, rows, tag)
+            self.info_hint.place_forget()
 
         self.run(job, done)
 
 
 def main():
+    theme.enable_high_dpi()
     root = tk.Tk()
     App(root)
     root.mainloop()
