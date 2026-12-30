@@ -81,7 +81,7 @@ class BmwTests(unittest.TestCase):
         )
         self.assertEqual(bmw.read_faults(self.adapter, 0x72), [])
 
-    def test_kwp_fallback(self):
+    def test_kwp_module(self):
         self.assertEqual(bmw.read_faults(self.adapter, 0x60), [("9312", "status 0x24")])
 
     def test_absent_module(self):

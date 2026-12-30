@@ -31,7 +31,7 @@ MODULES = {
 ALL_ADDRESSES = [a for a in range(0x80)]
 
 UDS_READ = b"\x19\x02\x0c"  # DTCs by status: pending or confirmed
-KWP_READ = b"\x18\x02\xff\xff"  # all DTCs, older E series modules
+KWP_READ = b"\x18\x02\xff\xff"  # all DTCs, E series modules
 
 
 def _final(messages):
@@ -43,26 +43,29 @@ def _final(messages):
 
 
 def read_faults(adapter, address):
-    """Return [(code, status)] for one module, or None if nothing answers."""
-    try:
-        reply = _final(adapter.module_request(address, UDS_READ))
-    except NoData:
-        return None
-    if reply[:2] == b"\x59\x02":
-        return [
-            (reply[i : i + 3].hex().upper(), _uds_status(reply[i + 3]))
-            for i in range(3, len(reply) - 3, 4)
-        ]
+    """Return [(code, status)] for one module, or None if nothing answers.
+
+    Asks the E series way (KWP2000) first, then the F series way (UDS).
+    """
     try:
         reply = _final(adapter.module_request(address, KWP_READ))
+    except NoData:
+        return None
+    if reply[:1] == b"\x58" and len(reply) >= 2:
+        data = reply[2 : 2 + 3 * reply[1]]
+        return [
+            (data[i : i + 2].hex().upper(), f"status 0x{data[i + 2]:02X}")
+            for i in range(0, len(data) - 2, 3)
+        ]
+    try:
+        reply = _final(adapter.module_request(address, UDS_READ))
     except NoData as exc:
         raise AdapterError("The module stopped answering") from exc
-    if reply[:1] != b"\x58" or len(reply) < 2:
+    if reply[:2] != b"\x59\x02":
         raise AdapterError(f"Unsupported reply: {reply.hex(' ').upper()}")
-    data = reply[2 : 2 + 3 * reply[1]]
     return [
-        (data[i : i + 2].hex().upper(), f"status 0x{data[i + 2]:02X}")
-        for i in range(0, len(data) - 2, 3)
+        (reply[i : i + 3].hex().upper(), _uds_status(reply[i + 3]))
+        for i in range(3, len(reply) - 3, 4)
     ]
 
 
