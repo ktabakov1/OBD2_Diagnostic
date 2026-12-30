@@ -1,0 +1,102 @@
+import unittest
+
+from obd2diag.adapters.base import AdapterError
+from obd2diag.adapters.elm327 import ELM327
+from obd2diag.dtc import decode
+from obd2diag.scanner import PENDING, Scanner
+from obd2diag.simulator import SimulatedELM327
+
+
+class Scripted(SimulatedELM327):
+    """Replies with fixed lines for chosen commands."""
+
+    def __init__(self, replies):
+        super().__init__()
+        self.replies = replies
+
+    def _handle(self, command):
+        return self.replies.get(command) or super()._handle(command)
+
+
+def connect(transport=None):
+    adapter = ELM327(transport or SimulatedELM327(), timeout=0.2)
+    adapter.connect()
+    return Scanner(adapter)
+
+
+class CanTests(unittest.TestCase):
+    def setUp(self):
+        self.scanner = connect()
+
+    def test_codes(self):
+        self.assertEqual([c for _, c, _ in self.scanner.read_codes()], ["P0301", "P0420", "P0171"])
+        self.assertEqual([c for _, c, _ in self.scanner.read_codes(PENDING)], ["P0128"])
+
+    def test_clear(self):
+        self.scanner.clear_codes()
+        self.assertEqual(self.scanner.read_codes(), [])
+        self.assertFalse(self.scanner.readiness()["mil"])
+
+    def test_multi_frame_vin(self):
+        self.assertEqual(self.scanner.vin(), "SIMULATEDVIN00001")
+
+    def test_live_data(self):
+        self.assertIn(0x0C, self.scanner.supported_pids())
+        self.assertIn(0x42, self.scanner.supported_pids())
+        self.assertEqual(self.scanner.read_pid(0x05), 90)
+        self.assertAlmostEqual(self.scanner.read_pid(0x42), 14.1)
+        self.assertIsNone(self.scanner.read_pid(0x5C))
+
+    def test_readiness(self):
+        monitors = self.scanner.readiness()["monitors"]
+        self.assertTrue(monitors["Misfire"])
+        self.assertFalse(monitors["O2 sensor"])
+
+    def test_refused_clear(self):
+        scanner = connect(Scripted({"04": ["7E8 03 7F 04 22"]}))
+        with self.assertRaises(AdapterError):
+            scanner.clear_codes()
+
+    def test_bus_error(self):
+        scanner = connect(Scripted({"03": ["CAN ERROR"]}))
+        with self.assertRaises(AdapterError):
+            scanner.read_codes()
+
+    def test_ignition_off(self):
+        with self.assertRaises(AdapterError):
+            connect(Scripted({"0100": ["SEARCHING...", "UNABLE TO CONNECT"]}))
+
+
+class LegacyTests(unittest.TestCase):
+    """ISO 9141-2 style replies: 3 header bytes, data, checksum."""
+
+    def setUp(self):
+        self.scanner = connect(Scripted({
+            "ATDPN": ["A3"],
+            "0100": ["48 6B 10 41 00 BE 1F A8 13 00"],
+            "03": ["48 6B 10 43 03 01 04 20 00 00 00"],
+            "0902": [
+                "48 6B 10 49 02 02 47 31 4A 43 00",
+                "48 6B 10 49 02 01 00 00 00 31 00",
+                "48 6B 10 49 02 03 35 34 34 34 00",
+                "48 6B 10 49 02 04 52 37 32 35 00",
+                "48 6B 10 49 02 05 32 33 36 37 00",
+            ],
+        }))
+
+    def test_codes(self):
+        self.assertEqual([c for _, c, _ in self.scanner.read_codes()], ["P0301", "P0420"])
+
+    def test_vin(self):
+        self.assertEqual(self.scanner.vin(), "1G1JC5444R7252367")
+
+
+class DtcTests(unittest.TestCase):
+    def test_letters(self):
+        self.assertEqual(decode(0x41, 0x23), "C0123")
+        self.assertEqual(decode(0xC1, 0x00), "U0100")
+        self.assertEqual(decode(0x9A, 0xBC), "B1ABC")
+
+
+if __name__ == "__main__":
+    unittest.main()
