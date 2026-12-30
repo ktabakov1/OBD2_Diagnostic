@@ -35,6 +35,17 @@ class Adapter(ABC):
         payload starting at the response mode byte (e.g. 41 0C 1A F8).
         """
 
+    def start_module_access(self):
+        """Prepare for requests to single modules (beyond standard OBD2)."""
+        raise AdapterError("This adapter cannot reach individual modules")
+
+    def module_request(self, address: int, data: bytes):
+        """Send a diagnostic request to one module and return its messages."""
+        raise AdapterError("This adapter cannot reach individual modules")
+
+    def end_module_access(self):
+        """Go back to standard OBD2."""
+
     def info(self):
         """Human readable details about the adapter and the link."""
         return {}

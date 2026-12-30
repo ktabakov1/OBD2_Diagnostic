@@ -18,6 +18,7 @@ class SimulatedELM327:
         self._reply = bytearray()
         self._input = bytearray()
         self._start = time.monotonic()
+        self._module = None  # set while a single module is addressed
 
     # pyserial-like interface
     def write(self, data):
@@ -40,6 +41,10 @@ class SimulatedELM327:
         self._reply.clear()
 
     def _handle(self, command):
+        if command.startswith("ATCEA"):
+            self._module = int(command[5:], 16) if command[5:] else None
+        elif command == "ATD":
+            self._module = None
         if command.startswith("AT"):
             return [
                 {
@@ -53,6 +58,8 @@ class SimulatedELM327:
             request = bytes.fromhex(command)
         except ValueError:
             return ["?"]
+        if self._module is not None:
+            return self._module_reply(self._module, request)
         payload = self._respond(request)
         return self._frames(payload) if payload else ["NO DATA"]
 
@@ -100,6 +107,35 @@ class SimulatedELM327:
         if request == b"\x09\x02":
             return b"\x49\x02\x01" + VIN
         return None
+
+    def _module_reply(self, address, request):
+        uds = {  # DTC (3 bytes) + status
+            0x12: bytes.fromhex("480A12 08 480B12 09"),
+            0x29: bytes.fromhex("480CBA 09"),
+            0x72: b"",
+        }
+        if address in uds:
+            if request[:1] != b"\x19":
+                payload = b"\x7f" + request[:1] + b"\x11"
+            else:
+                payload = b"\x59\x02\xff" + uds[address]
+        elif address == 0x60:  # an older module that only speaks KWP2000
+            if request[:1] == b"\x18":
+                payload = bytes.fromhex("58 01 9312 24")
+            else:
+                payload = b"\x7f" + request[:1] + b"\x11"
+        else:
+            return ["NO DATA"]
+
+        def line(data):
+            return f"{0x600 + address:03X} F1 " + " ".join(f"{b:02X}" for b in data)
+
+        if len(payload) <= 6:
+            return [line(bytes([len(payload)]) + payload)]
+        lines = [line(bytes([0x10 | len(payload) >> 8, len(payload) & 0xFF]) + payload[:5])]
+        for number, start in enumerate(range(5, len(payload), 6), 1):
+            lines.append(line(bytes([0x20 | number & 0x0F]) + payload[start : start + 6]))
+        return lines
 
     def _frames(self, payload):
         def line(data):

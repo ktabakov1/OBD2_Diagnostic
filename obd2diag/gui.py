@@ -3,9 +3,11 @@
 import queue
 import threading
 import tkinter as tk
+import webbrowser
 from tkinter import messagebox, ttk
+from urllib.parse import quote_plus
 
-from . import theme
+from . import bmw, theme
 from .adapters.base import AdapterError
 from .adapters.elm327 import ELM327, list_ports, open_serial
 from .pids import PIDS
@@ -23,6 +25,8 @@ class App:
         self.live = False
         self.supported = []
         self.tiles = {}
+        self.scanning = False
+        self.module_rows = []
         self.fonts = theme.apply(root)
         # All adapter traffic runs on one worker thread so commands never overlap.
         self.jobs = queue.Queue()
@@ -92,6 +96,19 @@ class App:
         self.live_button = self._button(bar, "Start", self.toggle_live, "Accent.TButton")
         self.tile_area = self._scrollable(live)
         self.live_hint = self._hint(live, "Connect to see the values your car supports")
+
+        modules = self._page("BMW modules")
+        bar = self._bar(modules)
+        self._button(bar, "Scan main modules", lambda: self.scan_modules(bmw.MODULES), "Accent.TButton")
+        self._button(bar, "Full scan", lambda: self.scan_modules(bmw.ALL_ADDRESSES))
+        self.stop_button = ttk.Button(bar, text="Stop", command=self.stop_scan, state="disabled")
+        self.stop_button.pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Search code online", command=self.search_code).pack(side="right")
+        self.modules = self._table(modules, ("Module", "Address", "Code", "Status"), (260, 80, 100, 340))
+        self.modules.tag_configure("fault", foreground=theme.DANGER)
+        self.modules.tag_configure("good", foreground=theme.MUTED)
+        self.modules.bind("<Double-1>", lambda _: self.search_code())
+        self.modules_hint = self._hint(self.modules, "Connect to a BMW, then scan")
 
         vehicle = self._page("Vehicle")
         bar = self._bar(vehicle)
@@ -319,6 +336,11 @@ class App:
     def disconnect(self):
         adapter, self.scanner = self.scanner.adapter, None
         self.live = False
+        self.scanning = False
+        self.module_rows = []
+        self.stop_button["state"] = "disabled"
+        self.modules.delete(*self.modules.get_children())
+        self._show_hint(self.modules_hint, "Connect to a BMW, then scan")
         self.live_button["text"] = "Start"
         self.run(adapter.close, lambda _: None)
         self.connect_button["text"] = "Connect"
@@ -403,6 +425,93 @@ class App:
                 self.show_error(exc)
 
         self.run(lambda: scanner.read_pid(code), done, failed)
+
+    # -- BMW modules -------------------------------------------------------
+
+    def scan_modules(self, addresses):
+        scanner = self.scanner
+        addresses = list(addresses)
+        self.live = False
+        self.live_button["text"] = "Start"
+        self.scanning = True
+        for button in self.buttons:  # nothing else may talk to the adapter now
+            button["state"] = "disabled"
+        self.stop_button["state"] = "normal"
+        self.module_rows = []
+        self.modules.delete(*self.modules.get_children())
+        self._show_hint(self.modules_hint, "Scanning…")
+
+        def failed(exc):
+            if scanner is self.scanner:
+                self._finish_scan(scanner, "Scan failed")
+                self.show_error(exc)
+
+        self.run(
+            scanner.adapter.start_module_access,
+            lambda _: self._scan_step(scanner, addresses, 0, 0),
+            failed,
+        )
+
+    def _scan_step(self, scanner, addresses, index, found):
+        if scanner is not self.scanner:
+            return
+        if not self.scanning or index >= len(addresses):
+            word = "finished" if index >= len(addresses) else "stopped"
+            self._finish_scan(scanner, f"Scan {word}: {found} module(s) answered")
+            return
+        address = addresses[index]
+        name = bmw.MODULES.get(address, "Unknown module")
+        self.status.set(f"Scanning 0x{address:02X} ({index + 1}/{len(addresses)})…")
+
+        def add(code, status, tag):
+            row = (name, f"0x{address:02X}", code, status)
+            self.modules_hint.place_forget()
+            stripe = "stripe" if len(self.module_rows) % 2 else ""
+            self.module_rows.append(row)
+            self.modules.insert("", "end", values=row, tags=[t for t in (tag, stripe) if t])
+
+        def done(faults):
+            if scanner is not self.scanner:
+                return
+            if faults:
+                for code, status in faults:
+                    add(code, status, "fault")
+            elif faults is not None:
+                add("–", "no faults", "good")
+            self._scan_step(scanner, addresses, index + 1, found + (faults is not None))
+
+        def failed(exc):
+            if scanner is self.scanner:  # one bad module must not end the scan
+                add("–", str(exc), "good")
+                self._scan_step(scanner, addresses, index + 1, found + 1)
+
+        self.run(lambda: bmw.read_faults(scanner.adapter, address), done, failed)
+
+    def _finish_scan(self, scanner, message):
+        self.scanning = False
+        self.stop_button["state"] = "disabled"
+
+        def restored(_):
+            if scanner is self.scanner:
+                for button in self.buttons:
+                    button["state"] = "normal"
+                self.status.set(message)
+                if not self.module_rows:
+                    self._show_hint(self.modules_hint, "No module answered")
+
+        self.run(scanner.adapter.end_module_access, restored)
+
+    def stop_scan(self):
+        self.scanning = False
+
+    def search_code(self):
+        selected = self.modules.selection()
+        values = self.modules.item(selected[0], "values") if selected else None
+        if not values or values[2] == "–":
+            self.status.set("Select a fault code first")
+            return
+        query = quote_plus(f"BMW fault code {values[2]} {values[0]}")
+        webbrowser.open(f"https://www.google.com/search?q={query}")
 
     def read_info(self):
         scanner = self.scanner

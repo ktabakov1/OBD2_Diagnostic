@@ -1,5 +1,6 @@
 import unittest
 
+from obd2diag import bmw
 from obd2diag.adapters.base import AdapterError
 from obd2diag.adapters.elm327 import ELM327
 from obd2diag.dtc import decode
@@ -65,6 +66,36 @@ class CanTests(unittest.TestCase):
     def test_ignition_off(self):
         with self.assertRaises(AdapterError):
             connect(Scripted({"0100": ["SEARCHING...", "UNABLE TO CONNECT"]}))
+
+
+class BmwTests(unittest.TestCase):
+    def setUp(self):
+        self.scanner = connect()
+        self.adapter = self.scanner.adapter
+        self.adapter.start_module_access()
+
+    def test_uds_faults(self):
+        self.assertEqual(
+            bmw.read_faults(self.adapter, 0x12),
+            [("480A12", "stored"), ("480B12", "present now, stored")],
+        )
+        self.assertEqual(bmw.read_faults(self.adapter, 0x72), [])
+
+    def test_kwp_fallback(self):
+        self.assertEqual(bmw.read_faults(self.adapter, 0x60), [("9312", "status 0x24")])
+
+    def test_absent_module(self):
+        self.assertIsNone(bmw.read_faults(self.adapter, 0x01))
+
+    def test_obd_works_afterwards(self):
+        bmw.read_faults(self.adapter, 0x29)
+        self.adapter.end_module_access()
+        self.assertEqual(self.scanner.vin(), "SIMULATEDVIN00001")
+
+    def test_needs_fast_can(self):
+        scanner = connect(Scripted({"ATDPN": ["A3"], "0100": ["48 6B 10 41 00 BE 1F A8 13 00"]}))
+        with self.assertRaises(AdapterError):
+            scanner.adapter.start_module_access()
 
 
 class LegacyTests(unittest.TestCase):
