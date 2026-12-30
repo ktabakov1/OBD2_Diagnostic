@@ -147,3 +147,43 @@ class SimulatedELM327:
         for number, start in enumerate(range(6, len(payload), 7), 1):
             lines.append(line(bytes([0x20 | number & 0x0F]) + payload[start : start + 7]))
         return lines
+
+
+class SimulatedKLine:
+    """A K-line cable plus a few E46 modules, including the cable's echo."""
+
+    def __init__(self):
+        self._reply = bytearray()
+
+    def write(self, frame):
+        self._reply += frame  # echo
+        if frame[0] == 0xB8:  # KWP2000*
+            if frame[1] == 0x29:
+                self._answer(bytes([0xB8, 0xF1, 0x29, 5]) + bytes.fromhex("58 01 5E20 24"))
+            return
+        address, command = frame[0], frame[2]
+        faults = {
+            0x12: bytes.fromhex("02 CA 01 02 CB 03 04"),
+            0x80: bytes([0]),
+            0xA4: bytes.fromhex("01 0C 22 01"),
+        }
+        if address in faults and command == 0x04:
+            data = faults[address]
+            self._answer(bytes([address, len(data) + 4, 0xA0]) + data)
+
+    def _answer(self, frame):
+        value = 0
+        for byte in frame:
+            value ^= byte
+        self._reply += frame + bytes([value])
+
+    def read(self, size=1):
+        chunk = bytes(self._reply[:size])
+        del self._reply[:size]
+        return chunk
+
+    def reset_input_buffer(self):
+        self._reply.clear()
+
+    def close(self):
+        self._reply.clear()

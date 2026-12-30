@@ -7,12 +7,13 @@ import webbrowser
 from tkinter import messagebox, ttk
 from urllib.parse import quote_plus
 
-from . import bmw, theme
+from . import bmw, e46, theme
 from .adapters.base import AdapterError
 from .adapters.elm327 import ELM327, list_ports, open_serial
+from .kline import KLine, open_kline
 from .pids import PIDS
 from .scanner import PENDING, PERMANENT, STORED, Scanner
-from .simulator import SimulatedELM327
+from .simulator import SimulatedELM327, SimulatedKLine
 
 SIMULATOR = "Simulator (no hardware)"
 TILE_COLUMNS = 3
@@ -27,6 +28,8 @@ class App:
         self.tiles = {}
         self.scanning = False
         self.module_rows = []
+        self.e46_scanning = False
+        self.e46_rows = []
         self.fonts = theme.apply(root)
         # All adapter traffic runs on one worker thread so commands never overlap.
         self.jobs = queue.Queue()
@@ -97,7 +100,7 @@ class App:
         self.tile_area = self._scrollable(live)
         self.live_hint = self._hint(live, "Connect to see the values your car supports")
 
-        modules = self._page("BMW modules")
+        modules = self._page("BMW D-CAN")
         bar = self._bar(modules)
         self._button(bar, "Scan main modules", lambda: self.scan_modules(bmw.MODULES), "Accent.TButton")
         self._button(bar, "Full scan", lambda: self.scan_modules(bmw.ALL_ADDRESSES))
@@ -109,6 +112,8 @@ class App:
         self.modules.tag_configure("good", foreground=theme.MUTED)
         self.modules.bind("<Double-1>", lambda _: self.search_code())
         self.modules_hint = self._hint(self.modules, "Connect to a BMW, then scan")
+
+        self._build_e46()
 
         vehicle = self._page("Vehicle")
         bar = self._bar(vehicle)
@@ -285,8 +290,10 @@ class App:
     def refresh_ports(self):
         self.ports = {f"{device} - {name}": device for device, name in list_ports()}
         self.port["values"] = [*self.ports, SIMULATOR]
-        if not self.port.get() or self.port.get() not in self.port["values"]:
-            self.port.current(0)
+        self.e46_port["values"] = [*self.ports, SIMULATOR]
+        for box in (self.port, self.e46_port):
+            if not box.get() or box.get() not in box["values"]:
+                box.current(0)
 
     def toggle_connection(self):
         if self.scanner:
@@ -505,13 +512,119 @@ class App:
         self.scanning = False
 
     def search_code(self):
-        selected = self.modules.selection()
-        values = self.modules.item(selected[0], "values") if selected else None
-        if not values or values[2] == "–":
+        self._search(self.modules, "BMW")
+
+    def _search(self, table, car):
+        selected = table.selection()
+        values = table.item(selected[0], "values") if selected else None
+        if not values or values[2] in ("–", "?"):
             self.status.set("Select a fault code first")
             return
-        query = quote_plus(f"BMW fault code {values[2]} {values[0]}")
+        query = quote_plus(f"{car} fault code {values[2]} {values[0]}")
         webbrowser.open(f"https://www.google.com/search?q={query}")
+
+    # -- BMW E46 over K-line (its own cable, not the ELM327) -----------------
+
+    def _build_e46(self):
+        page = self._page("E46 K-line")
+        bar = self._bar(page)
+        ttk.Label(bar, text="K+DCAN cable", style="Muted.TLabel", background=theme.CARD).pack(
+            side="left"
+        )
+        self.e46_port = ttk.Combobox(bar, state="readonly")
+        self.e46_port.pack(side="left", padx=8, fill="x", expand=True)
+        bar = self._bar(page)
+        bar.pack_configure(pady=(8, 0))
+        self.e46_buttons = []
+        for text, addresses, style in (
+            ("Scan main modules", e46.MODULES, "Accent.TButton"),
+            ("Full scan", e46.ALL_ADDRESSES, "TButton"),
+        ):
+            button = ttk.Button(
+                bar, text=text, style=style, command=lambda a=addresses: self.scan_e46(a)
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.e46_buttons.append(button)
+        self.e46_stop = ttk.Button(bar, text="Stop", command=self.stop_e46, state="disabled")
+        self.e46_stop.pack(side="left")
+        ttk.Button(
+            bar, text="Search code online",
+            command=lambda: self._search(self.e46_table, "BMW E46"),
+        ).pack(side="right")
+        self.e46_table = self._table(page, ("Module", "Address", "Code", "Details"), (250, 80, 70, 380))
+        self.e46_table.tag_configure("fault", foreground=theme.DANGER)
+        self.e46_table.tag_configure("good", foreground=theme.MUTED)
+        self.e46_table.bind("<Double-1>", lambda _: self._search(self.e46_table, "BMW E46"))
+        self.e46_hint = self._hint(self.e46_table, "Plug in the cable, ignition on, then scan")
+
+    def scan_e46(self, addresses):
+        choice = self.e46_port.get()
+        addresses = list(addresses)
+        self.e46_scanning = True
+        for button in self.e46_buttons:
+            button["state"] = "disabled"
+        self.e46_stop["state"] = "normal"
+        self.e46_rows = []
+        self.e46_table.delete(*self.e46_table.get_children())
+        self._show_hint(self.e46_hint, "Scanning…")
+
+        def job():
+            transport = SimulatedKLine() if choice == SIMULATOR else open_kline(self.ports[choice])
+            return KLine(transport, log=self._log)
+
+        def failed(exc):
+            self._finish_e46(None, "Scan failed")
+            self.show_error(exc)
+
+        self.run(job, lambda link: self._e46_step(link, addresses, 0, 0), failed)
+
+    def _e46_step(self, link, addresses, index, found):
+        if not self.e46_scanning or index >= len(addresses):
+            word = "finished" if index >= len(addresses) else "stopped"
+            self._finish_e46(link, f"E46 scan {word}: {found} module(s) answered")
+            return
+        address = addresses[index]
+        name = e46.MODULES.get(address, "Unknown module")
+        self.status.set(f"Scanning 0x{address:02X} ({index + 1}/{len(addresses)})…")
+
+        def add(code, detail, tag):
+            row = (name, f"0x{address:02X}", code, detail)
+            self.e46_hint.place_forget()
+            stripe = "stripe" if len(self.e46_rows) % 2 else ""
+            self.e46_rows.append(row)
+            self.e46_table.insert("", "end", values=row, tags=[t for t in (tag, stripe) if t])
+
+        def done(faults):
+            if faults:
+                for code, detail in faults:
+                    add(code, detail, "fault")
+            elif faults is not None:
+                add("–", "no faults", "good")
+            self._e46_step(link, addresses, index + 1, found + (faults is not None))
+
+        def failed(exc):
+            if str(exc).startswith(("No echo", "Connection")):  # the cable, not a module
+                self._finish_e46(link, "Scan failed")
+                self.show_error(exc)
+            else:
+                add("–", str(exc), "good")
+                self._e46_step(link, addresses, index + 1, found + 1)
+
+        self.run(lambda: e46.read_faults(link, address), done, failed)
+
+    def _finish_e46(self, link, message):
+        self.e46_scanning = False
+        if link:
+            self.run(link.close, lambda _: None)
+        for button in self.e46_buttons:
+            button["state"] = "normal"
+        self.e46_stop["state"] = "disabled"
+        self.status.set(message)
+        if not self.e46_rows:
+            self._show_hint(self.e46_hint, "No module answered")
+
+    def stop_e46(self):
+        self.e46_scanning = False
 
     def read_info(self):
         scanner = self.scanner
