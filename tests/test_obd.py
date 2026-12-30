@@ -1,10 +1,12 @@
 import unittest
 
+from obd2diag import bmw, e46
 from obd2diag.adapters.base import AdapterError
 from obd2diag.adapters.elm327 import ELM327
 from obd2diag.dtc import decode
+from obd2diag.kline import KLine
 from obd2diag.scanner import PENDING, Scanner
-from obd2diag.simulator import SimulatedELM327
+from obd2diag.simulator import SimulatedELM327, SimulatedKLine
 
 
 class Scripted(SimulatedELM327):
@@ -67,6 +69,36 @@ class CanTests(unittest.TestCase):
             connect(Scripted({"0100": ["SEARCHING...", "UNABLE TO CONNECT"]}))
 
 
+class BmwTests(unittest.TestCase):
+    def setUp(self):
+        self.scanner = connect()
+        self.adapter = self.scanner.adapter
+        self.adapter.start_module_access()
+
+    def test_uds_faults(self):
+        self.assertEqual(
+            bmw.read_faults(self.adapter, 0x12),
+            [("480A12", "stored"), ("480B12", "present now, stored")],
+        )
+        self.assertEqual(bmw.read_faults(self.adapter, 0x72), [])
+
+    def test_kwp_module(self):
+        self.assertEqual(bmw.read_faults(self.adapter, 0x60), [("9312", "status 0x24")])
+
+    def test_absent_module(self):
+        self.assertIsNone(bmw.read_faults(self.adapter, 0x01))
+
+    def test_obd_works_afterwards(self):
+        bmw.read_faults(self.adapter, 0x29)
+        self.adapter.end_module_access()
+        self.assertEqual(self.scanner.vin(), "SIMULATEDVIN00001")
+
+    def test_needs_fast_can(self):
+        scanner = connect(Scripted({"ATDPN": ["A3"], "0100": ["48 6B 10 41 00 BE 1F A8 13 00"]}))
+        with self.assertRaises(AdapterError):
+            scanner.adapter.start_module_access()
+
+
 class LegacyTests(unittest.TestCase):
     """ISO 9141-2 style replies: 3 header bytes, data, checksum."""
 
@@ -89,6 +121,47 @@ class LegacyTests(unittest.TestCase):
 
     def test_vin(self):
         self.assertEqual(self.scanner.vin(), "1G1JC5444R7252367")
+
+
+class E46Tests(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        self.link = KLine(
+            SimulatedKLine(), timeout=0.01, gap=0,
+            log=lambda direction, text: self.sent.append(text) if direction == ">" else None,
+        )
+
+    def test_ds2_faults(self):
+        self.assertEqual(
+            e46.read_faults(self.link, 0x12),
+            [("CA", "record CA 01 02"), ("CB", "record CB 03 04")],
+        )
+        self.assertEqual(e46.read_faults(self.link, 0x80), [])
+        self.assertEqual(self.sent[0], "12 04 04 12")  # address, length, command, XOR
+
+    def test_kwp_dsc(self):
+        self.assertEqual(e46.read_faults(self.link, 0x29), [("5E20", "status 0x24")])
+        self.assertEqual(self.sent[-1], "B8 29 F1 04 18 02 FF FF 7E")
+
+    def test_absent_module(self):
+        self.assertIsNone(e46.read_faults(self.link, 0x44))
+
+    def test_no_echo(self):
+        class Dead(SimulatedKLine):
+            def write(self, frame):
+                pass
+
+        link = KLine(Dead(), timeout=0.01, gap=0)
+        with self.assertRaisesRegex(AdapterError, "No echo"):
+            e46.read_faults(link, 0x12)
+
+    def test_bad_checksum(self):
+        class Noisy(SimulatedKLine):
+            def _answer(self, frame):
+                self._reply += frame + b"\x00"
+
+        with self.assertRaisesRegex(AdapterError, "Broken"):
+            e46.read_faults(KLine(Noisy(), timeout=0.01, gap=0), 0xA4)
 
 
 class DtcTests(unittest.TestCase):

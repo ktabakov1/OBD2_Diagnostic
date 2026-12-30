@@ -31,6 +31,7 @@ class ELM327(Adapter):
         self.version = ""
         self.protocol = ""
         self.protocol_name = ""
+        self._module = None
 
     # -- low level ---------------------------------------------------------
 
@@ -133,6 +134,45 @@ class ELM327(Adapter):
         if not result:
             raise NoData("No data")
         return result
+
+    # -- module access (BMW D-CAN, extended addressing) ----------------------
+
+    def start_module_access(self):
+        if self.protocol != "6":
+            raise AdapterError(
+                "Module access needs a car on 500 kbaud CAN (BMW D-CAN, about 2007 on)"
+            )
+        for setup in ("ATSH6F1", "ATFCSH6F1", "ATAL", "ATAT0", "ATSTFF"):
+            self._expect_ok(setup)
+        self._module = None
+
+    def module_request(self, address, data):
+        if address != self._module:
+            self._module = None
+            target = f"{address:02X}"
+            for setup in (
+                f"ATCEA{target}",  # extended address byte
+                f"ATCRA{0x600 + address:03X}",  # listen to this module only
+                f"ATFCSD{target}3000 00".replace(" ", ""),
+                "ATFCSM1",
+            ):
+                self._expect_ok(setup)
+            self._module = address
+        frames = []
+        for line in self._send(data, timeout=10):
+            tokens = line.split()
+            if len(tokens) > 2 and tokens[1] == "F1":  # addressed to the tester
+                frames.append(" ".join([tokens[0], *tokens[2:]]))
+        messages = [m for replies in self._parse_can(frames).values() for m in replies]
+        if not messages:
+            raise NoData("No data")
+        return messages
+
+    def end_module_access(self):
+        self._module = None
+        self.command("ATD")  # restore every default, then our settings
+        for setup in ("ATE0", "ATL0", "ATS1", "ATH1", f"ATSP{self.protocol}"):
+            self.command(setup)
 
     # -- frame parsing -----------------------------------------------------
 
